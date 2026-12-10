@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from stratum.optimizer.logical._base import IRNode, Fitted
+from stratum.optimizer.physical._representation import FrameLib
 from stratum.runtime._object_size import UNKNOWN_SIZE, get_size_estimator
 
 import logging
@@ -128,6 +129,23 @@ class EstimatorExecution:
     The generic estimator walker remains the fallback for pass-through models
     and implementations without a specialized size estimate.
     """
+
+    @classmethod
+    def accepts_input_lib(cls, op: IRNode, index: int, lib) -> bool:
+        """Require pandas method kwargs for estimators that cannot read Polars.
+
+        Execution converts a Polars X (and y) for such estimators, but kwargs
+        values reach the estimator method unchanged. The planner therefore
+        delivers them as pandas: it converts an edge only where the pandas
+        index would be a default RangeIndex, and otherwise runs the producer on
+        pandas, so a kwarg aligned with X by index label keeps its labels.
+        """
+        from stratum.optimizer.logical._ops import estm_reads_polars
+
+        if (lib is FrameLib.POLARS and index in op.kwargs_input_indices()
+                and not estm_reads_polars(op.original_estimator)):
+            return False
+        return super().accepts_input_lib(op, index, lib)
 
     def process(self, inputs: list):
         task_data = self.extract_args_from_inputs(inputs)

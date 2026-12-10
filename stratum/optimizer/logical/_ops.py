@@ -292,6 +292,11 @@ class BaseEstimatorOp(Op):
             return mode
         return self.fallback_mode
 
+    def kwargs_input_indices(self) -> frozenset[int]:
+        """Indices of the inputs that feed estimator method kwargs."""
+        from stratum.optimizer._op_utils import _iter_operand_refs
+        return frozenset(ref.k for ref in _iter_operand_refs(self.kwargs))
+
     def method_kwargs(self, key: str | None, inputs: list) -> dict:
         """Resolve the kwargs group `key` against `inputs`, as skrub's
         `Apply._eval_kwargs` does for the method it is about to call."""
@@ -442,13 +447,21 @@ def _supports_polars_itself(estimator):
     # other_frameworks = estimator.__class__.__module__.startswith("xgboost.")
     return is_sklearn or is_stratum #or other_frameworks
 
+def estm_reads_polars(estimator):
+    """Whether ``estimator`` can be called with Polars inputs.
+
+    Skrub's ``ApplyTo*`` wrappers forward their inputs to the wrapped
+    transformer, so the wrapped transformer decides.
+    """
+    if (estimator.__class__.__module__.startswith("skrub.")
+            and estimator.__class__.__name__.startswith("ApplyTo")):
+        estimator = estimator.transformer
+    return estm_supports_polars(estimator)
+
 def check_estm_inputs(estimator, mode, x, y):
     input_is_polars = type(x) == PlDataFrame
     converted = False
-    if estimator.__class__.__module__.startswith("skrub."):
-        if estimator.__class__.__name__.startswith("ApplyTo"):
-            estimator = estimator.transformer
-    if input_is_polars and not estm_supports_polars(estimator):
+    if input_is_polars and not estm_reads_polars(estimator):
         converted = True
         logger.debug(f"Predictor {estimator.__class__.__name__} does not support Polars DataFrame. Converting to Pandas DataFrame.")
         from stratum.optimizer.physical._conversion import to_pandas

@@ -223,7 +223,9 @@ class SklearnHistGradientBoosting(HistGradientBoostingOp):
         Polars 2 removed the interchange protocol used by scikit-learn 1.8.
         The planner converts feature frames before fitting and inference.
         """
-        return index != 0 or lib is FrameLib.PANDAS
+        if index == 0:
+            return lib is FrameLib.PANDAS
+        return super().accepts_input_lib(op, index, lib)
 
 
 # --- Nearest neighbors -------------------------------------------------------
