@@ -5,6 +5,8 @@ verify argument dispatch and the exclusion of fit-only dependencies from
 prediction.
 """
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -12,8 +14,8 @@ import pandas as pd
 import stratum as st
 from lightgbm import LGBMRegressor, early_stopping
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.model_selection import StratifiedShuffleSplit, train_test_split
 
 from stratum.frontend._api import grid_search
 
@@ -55,6 +57,23 @@ class SplitOffEvalSet(TransformerMixin, BaseEstimator):
 
     def transform(self, X):
         return {"X": X, "X_val": None, "y": None, "y_val": None}
+
+
+class TicketFrequency(TransformerMixin, BaseEstimator):
+    """Count ticket frequencies over X and an extra ticket Series passed as a kwarg.
+
+    ``pd.concat`` requires both inputs to be pandas objects.
+    """
+
+    def fit(self, X, y=None, *, extra_tickets):
+        self.counts_ = pd.concat([X["Ticket"], extra_tickets]).value_counts()
+        return self
+
+    def fit_transform(self, X, y=None, *, extra_tickets):
+        return self.fit(X, y, extra_tickets=extra_tickets).transform(X)
+
+    def transform(self, X):
+        return X["Ticket"].map(self.counts_).fillna(0).to_frame("frequency")
 
 
 def _frame(n=200, seed=0):
@@ -173,6 +192,51 @@ class TestEvalSetPipeline(ApplyKwargsRuntimeTest):
             grid_search(pipeline, cv=2, scoring=self.SCORING)
         self.assertEqual(len(iterations), 2)
         self.assertTrue(all(0 < n < 200 for n in iterations))
+
+
+
+class TestKwargsMatchThePandasOnlyEstimator(unittest.TestCase):
+    """A pandas-only estimator receives pandas kwargs when the plan reads Polars.
+
+    The greedy selector reads both CSV files with Polars. Execution converts X
+    to pandas for an estimator without Polars support; the planner must deliver
+    the graph-fed method kwargs as pandas as well.
+    """
+
+    def setUp(self):
+        self.enterContext(st.config_context(eager_data_ops=False))
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.train_path = str(directory / "passengers.csv")
+        self.extra_path = str(directory / "booking_manifest.csv")
+        pd.DataFrame({
+            "Ticket": [" A", "B ", "C", " A", "D", "B"] * 6,
+            "Survived": [0, 1, 1, 0, 1, 1] * 6,
+        }).to_csv(self.train_path, index=False)
+        pd.DataFrame({"Ticket": ["A", "D", "D"]}).to_csv(self.extra_path, index=False)
+
+    def _pipeline(self):
+        data = st.as_data_op(self.train_path).skb.apply_func(pd.read_csv)
+        extra = st.as_data_op(self.extra_path).skb.apply_func(pd.read_csv)
+        y = data["Survived"].skb.mark_as_y()
+        X = data.drop(columns="Survived").skb.mark_as_X(
+            cv=StratifiedShuffleSplit(n_splits=2, test_size=0.25, random_state=42),
+            split_kwargs={})
+        X = X.assign(Ticket=X["Ticket"].str.strip())
+        frequencies = X.skb.apply(
+            TicketFrequency(), y=y, no_wrap=True,
+            fit_transform_kwargs={"extra_tickets": extra["Ticket"]})
+        return frequencies.skb.apply(LogisticRegression(random_state=42), y=y)
+
+    def _scores(self, selector):
+        with st.config(implementation_selector=selector):
+            return grid_search(self._pipeline(), scoring="accuracy").results_["scores"]
+
+    def test_greedy_and_default_selectors_match_skrub(self):
+        skrub_scores = self._pipeline().skb.make_grid_search(
+            fitted=True, refit=False, scoring="accuracy").results_["mean_test_score"]
+        for selector in ("default", "greedy"):
+            with self.subTest(selector=selector):
+                np.testing.assert_allclose(self._scores(selector), skrub_scores)
 
 
 if __name__ == "__main__":

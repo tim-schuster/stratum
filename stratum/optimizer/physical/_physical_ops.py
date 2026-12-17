@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from stratum.optimizer.logical._base import IRNode, Fitted
+from stratum.optimizer.physical._representation import FrameLib
 from stratum.runtime._object_size import UNKNOWN_SIZE, get_size_estimator
 
 import logging
@@ -128,6 +129,35 @@ class EstimatorExecution:
     The generic estimator walker remains the fallback for pass-through models
     and implementations without a specialized size estimate.
     """
+
+    @classmethod
+    def accepts_input_lib(cls, op: IRNode, index: int, lib) -> bool:
+        """Require pandas inputs for pandas-only estimators with method kwargs.
+
+        Execution converts a Polars X (and y) for such estimators, but method
+        kwargs reach the estimator unchanged. When graph-fed kwargs may carry
+        frames or Series, deliver X, y, and those kwargs as pandas from the
+        planner so they retain matching index labels instead of losing labels
+        across a Polars round trip.
+        """
+        if lib is FrameLib.POLARS:
+            kwarg_indices = op.kwargs_input_indices()
+            if kwarg_indices:
+                from stratum.optimizer.logical._base import (
+                    FRAME_TYPES, OperandRef, OutputType,
+                )
+                from stratum.optimizer.logical._ops import estm_supports_polars
+
+                is_kwarg = index in kwarg_indices
+                is_xy = index == 0 or (isinstance(op.y, OperandRef) and index == op.y.k)
+                has_frame_kwarg = is_kwarg or (is_xy and any(
+                    op.inputs[k].output_type in FRAME_TYPES
+                    or op.inputs[k].output_type is OutputType.UNKNOWN
+                    for k in kwarg_indices
+                ))
+                if has_frame_kwarg and not estm_supports_polars(op.original_estimator):
+                    return False
+        return super().accepts_input_lib(op, index, lib)
 
     def process(self, inputs: list):
         task_data = self.extract_args_from_inputs(inputs)

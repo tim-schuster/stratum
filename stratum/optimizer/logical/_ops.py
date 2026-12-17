@@ -9,7 +9,7 @@ from sklearn.base import BaseEstimator
 from skrub._data_ops._data_ops import DataOp, SplitX, _wrap_estimator
 from pandas import DataFrame, Series
 import polars as pl
-from polars import DataFrame as PlDataFrame
+from polars import DataFrame as PlDataFrame, Series as PlSeries
 from stratum.frontend._pandas_calls import bind_pandas_method
 from stratum.frontend._skrub_graph import _collect_child_data_ops
 from stratum.optimizer.logical import _schema
@@ -292,6 +292,23 @@ class BaseEstimatorOp(Op):
             return mode
         return self.fallback_mode
 
+    def __setattr__(self, name: str, value) -> None:
+        if name == "kwargs":
+            self.__dict__.pop("_kwargs_indices_cache", None)
+        super().__setattr__(name, value)
+
+    def kwargs_input_indices(self) -> frozenset[int]:
+        """Indices of the inputs that feed estimator method kwargs."""
+        if not self.kwargs:
+            return frozenset()
+        cached = self.__dict__.get("_kwargs_indices_cache")
+        if cached is not None:
+            return cached
+        from stratum.optimizer._op_utils import _iter_operand_refs
+        indices = frozenset(ref.k for ref in _iter_operand_refs(self.kwargs))
+        self._kwargs_indices_cache = indices
+        return indices
+
     def method_kwargs(self, key: str | None, inputs: list) -> dict:
         """Resolve the kwargs group `key` against `inputs`, as skrub's
         `Apply._eval_kwargs` does for the method it is about to call."""
@@ -418,44 +435,72 @@ def estimator_parallel_config(n_jobs: int = None):
     else:
         return DummyConfigManager()
 
+def _unwrap_apply_to(estimator):
+    seen = set()
+    while (estimator.__class__.__module__.startswith("skrub.")
+           and estimator.__class__.__name__.startswith("ApplyTo")
+           and hasattr(estimator, "transformer")
+           and id(estimator) not in seen):
+        seen.add(id(estimator))
+        estimator = estimator.transformer
+    return estimator
+
+
+def _is_estimator_like(value) -> bool:
+    if isinstance(value, BaseEstimator):
+        return True
+    return (
+        not isinstance(value, type)
+        and callable(getattr(value, "fit", None))
+        and (callable(getattr(value, "transform", None))
+             or callable(getattr(value, "predict", None)))
+    )
+
+
 def estm_supports_polars(estimator):
     """Whether the estimator and its nested estimators pass the Polars support check.
 
-    Meta-estimators forward inputs to nested estimators, so check named parameters
-    recursively. The module-based check below is conservative for third-party
-    estimators, including LightGBM's read-only ``feature_names_in_`` property.
+    Skrub ``ApplyTo*`` wrappers forward inputs to their wrapped transformer,
+    and meta-estimators forward inputs to nested estimators. The module-based
+    check below is conservative for third-party estimators, including
+    LightGBM's read-only ``feature_names_in_`` property.
     """
+    estimator = _unwrap_apply_to(estimator)
     if not _supports_polars_itself(estimator):
         return False
     try:
         params = estimator.get_params(deep=True)
     except Exception:  # noqa: BLE001 - not an sklearn-style estimator
         return True
-    return all(_supports_polars_itself(v) for v in params.values()
-               if isinstance(v, BaseEstimator))
+    return all(
+        _supports_polars_itself(_unwrap_apply_to(v))
+        for v in params.values()
+        if _is_estimator_like(v)
+    )
 
 
 def _supports_polars_itself(estimator):
     module = estimator.__class__.__module__
     is_sklearn = module.startswith("sklearn.") or module.startswith("skrub.")
-    is_stratum = module.startswith("stratum.") and estimator.__class__.__name__.startswith("Rusty")
+    is_stratum = module.startswith("stratum.adapters.")
     # other_frameworks = estimator.__class__.__module__.startswith("xgboost.")
     return is_sklearn or is_stratum #or other_frameworks
 
 def check_estm_inputs(estimator, mode, x, y):
-    input_is_polars = type(x) == PlDataFrame
-    converted = False
-    if estimator.__class__.__module__.startswith("skrub."):
-        if estimator.__class__.__name__.startswith("ApplyTo"):
-            estimator = estimator.transformer
-    if input_is_polars and not estm_supports_polars(estimator):
-        converted = True
-        logger.debug(f"Predictor {estimator.__class__.__name__} does not support Polars DataFrame. Converting to Pandas DataFrame.")
+    if estm_supports_polars(estimator):
+        return False, x, y
+    converted = type(x) == PlDataFrame
+    if converted:
+        logger.debug(
+            f"Predictor {estimator.__class__.__name__} does not support Polars DataFrame. "
+            f"Converting to Pandas DataFrame."
+        )
         from stratum.optimizer.physical._conversion import to_pandas
         x = to_pandas(x)
-        if y is not None and mode in (FITTING_MODE, "fit"):
-            # Explicit edge conversions may already have converted y to pandas.
-            y = to_pandas(y)
+    if (y is not None and mode in (FITTING_MODE, "fit")
+            and isinstance(y, (PlDataFrame, PlSeries))):
+        from stratum.optimizer.physical._conversion import to_pandas
+        y = to_pandas(y)
     return converted, x, y
 
 def process_estimator_task(task_data):
